@@ -14,51 +14,124 @@ function parseContentRange(value: string | null) {
   return { start: Number(match[1]), end: Number(match[2]), total: Number(match[3]) };
 }
 
+// FETCH_TIMEOUT_MS covers the wait for headers only. A 4 MiB body from a cold host can take
+// longer than that, and a timeout on the whole body cut such streams in the middle.
+const BODY_IDLE_MS = 15_000;
+const STREAM_RETRIES = 3;
+
+async function fetchUpstream(url: string, headers: HeadersInit) {
+  const abort = new AbortController();
+  const timer = setTimeout(
+    () => abort.abort(new Error(`No answer within ${FETCH_TIMEOUT_MS} ms`)),
+    FETCH_TIMEOUT_MS,
+  );
+  try {
+    const res = await globalThis.fetch(url, { method: "GET", headers, signal: abort.signal });
+    return { res, abort };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Ends a body that stops sending data, so a stalled upstream cannot hold a client forever.
+function idleGuarded(
+  body: ReadableStream<Uint8Array>,
+  abort: AbortController,
+): ReadableStream<Uint8Array> {
+  const reader = body.getReader();
+  return new ReadableStream({
+    async pull(controller) {
+      const timer = setTimeout(
+        () => abort.abort(new Error(`Upstream sent nothing for ${BODY_IDLE_MS} ms`)),
+        BODY_IDLE_MS,
+      );
+      try {
+        const { done, value } = await reader.read();
+        if (done) controller.close();
+        else controller.enqueue(value);
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+    cancel(reason) {
+      abort.abort(reason);
+      return reader.cancel(reason).catch(() => {});
+    },
+  });
+}
+
 // Some hosts cap every response (dramabox-stream sends 4 MiB per 206) even when no Range was
 // asked for. Cloudflare drops Range on cache misses and wants the whole file, so fetch the
-// remaining ranges and send them on as one body.
+// remaining ranges and send them on as one body. A range that fails in the middle is asked
+// again from the first byte the client has not got.
 function joinCappedRanges(
   url: string,
   fetchHeaders: HeadersInit,
-  first: Response,
-  firstEnd: number,
+  first: ReadableStream<Uint8Array>,
   total: number,
   chunkBytes: number | null,
 ): ReadableStream<Uint8Array> {
   const headers = new Headers(fetchHeaders);
-  let next = firstEnd + 1;
-  const rangeFrom = (start: number) =>
-    chunkBytes ? `bytes=${start}-${Math.min(start + chunkBytes, total) - 1}` : `bytes=${start}-`;
-  let reader = first.body!.getReader();
+  let sent = 0;
+  let retries = 0;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = first.getReader();
+
+  async function openFrom(start: number) {
+    const range = chunkBytes
+      ? `bytes=${start}-${Math.min(start + chunkBytes, total) - 1}`
+      : `bytes=${start}-`;
+    headers.set("Range", range);
+    const { res, abort } = await fetchUpstream(url, headers);
+    const part = parseContentRange(res.headers.get("content-range"));
+    if (res.status !== 206 || !res.body || part?.start !== start || part.total !== total) {
+      await res.body?.cancel();
+      throw new Error(`Bad range from upstream: ${res.status} for ${range}`);
+    }
+    return idleGuarded(res.body, abort).getReader();
+  }
+
   return new ReadableStream({
     async pull(controller) {
       for (;;) {
-        const { done, value } = await reader.read();
-        if (!done) {
-          controller.enqueue(value);
-          return;
+        try {
+          if (!reader) reader = await openFrom(sent);
+          const { done, value } = await reader.read();
+          if (!done) {
+            sent += value.length;
+            controller.enqueue(value);
+            return;
+          }
+          if (sent >= total) {
+            controller.close();
+            return;
+          }
+          reader = null;
+        } catch (error) {
+          if (++retries > STREAM_RETRIES) throw error;
+          console.error(`[ts-proxy] retry at byte ${sent}/${total}: ${(error as Error).message}`);
+          reader?.cancel().catch(() => {});
+          reader = null;
         }
-        if (next >= total) {
-          controller.close();
-          return;
-        }
-        headers.set("Range", rangeFrom(next));
-        const res = await globalThis.fetch(url, {
-          headers,
-          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-        });
-        const part = parseContentRange(res.headers.get("content-range"));
-        if (res.status !== 206 || !res.body || part?.start !== next || part.total !== total) {
-          throw new Error(`Bad range from upstream: ${res.status} for ${rangeFrom(next)}`);
-        }
-        next = part.end + 1;
-        reader = res.body.getReader();
       }
     },
     cancel(reason) {
-      return reader.cancel(reason);
+      return reader?.cancel(reason);
     },
   });
+}
+
+// h3's sendStream never ends the response when the stream fails after the headers went out,
+// so the client waited forever. Dropping the connection lets the player ask again.
+async function streamToClient(
+  event: Parameters<typeof sendStream>[0],
+  stream: ReadableStream<Uint8Array>,
+) {
+  try {
+    await sendStream(event, stream);
+  } catch (error) {
+    console.error(`[ts-proxy] FAIL stream broke: ${(error as Error).message}`);
+    event.node.res.destroy();
+  }
 }
 
 // googlevideo throttles an open-ended request for most of a file (no Range, `bytes=0-`,
@@ -174,11 +247,7 @@ export default defineEventHandler(async (event) => {
     };
     console.log(`[ts-proxy] GET ${decryptedUrl}${range ? ` ${range}` : ""}`);
 
-    const response = await globalThis.fetch(decryptedUrl, {
-      method: "GET",
-      headers: fetchHeaders,
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    });
+    const { res: response, abort } = await fetchUpstream(decryptedUrl, fetchHeaders);
 
     if (!response.ok && response.status !== 416) {
       throw new Error(`Failed to fetch TS file: ${response.status} ${response.statusText}`);
@@ -207,22 +276,16 @@ export default defineEventHandler(async (event) => {
       throw new Error("Response body is empty");
     }
 
+    const body = idleGuarded(response.body, abort);
     const capped = parseContentRange(response.headers.get("content-range"));
     if (!range && response.status === 206 && capped?.start === 0) {
       setResponseHeaders(event, {
         "Accept-Ranges": "bytes",
         "Content-Length": String(capped.total),
       });
-      return sendStream(
+      return streamToClient(
         event,
-        joinCappedRanges(
-          decryptedUrl,
-          fetchHeaders,
-          response,
-          capped.end,
-          capped.total,
-          chunkBytes,
-        ),
+        joinCappedRanges(decryptedUrl, fetchHeaders, body, capped.total, chunkBytes),
       );
     }
 
@@ -237,7 +300,7 @@ export default defineEventHandler(async (event) => {
       setResponseHeader(event, "Content-Length", length);
     }
 
-    return sendStream(event, response.body);
+    return streamToClient(event, body);
   } catch (error: any) {
     console.error(`[ts-proxy] FAIL ${decryptedUrl || url}`, error.message);
     return sendError(
