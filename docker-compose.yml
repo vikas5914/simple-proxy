@@ -9,12 +9,12 @@ services:
     environment:
       URL_ENCRYPTION_KEY: ${URL_ENCRYPTION_KEY}
       PROXY_KEY: ${PROXY_KEY}
-    # The nanika-vm tunnel's cloudflared (/opt/nanika) reaches http://simple-proxy:3000 here.
+    # The shared tunnel's cloudflared (/opt/nanika/tunnel) reaches http://simple-proxy:3000 here.
     networks:
       - default
       - nanika
 
 networks:
   nanika:
-    name: nanika_default
+    name: nanika
     external: true
