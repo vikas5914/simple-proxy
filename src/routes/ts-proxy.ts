@@ -1,12 +1,11 @@
 import { setResponseHeaders, sendStream } from "h3";
-import { decryptUrl, getSecret } from "../utils/encryption";
 import { FETCH_TIMEOUT_MS } from "../utils/constants";
+import { readLink } from "../utils/link";
 import { isPromoRedirect } from "../utils/promo";
 import { getCachedSegment } from "./m3u8-proxy";
 
 // Check if caching is enabled via environment variable (disabled by default)
 const isCacheDisabled = () => process.env.ENABLE_CACHE !== "true";
-const encryptionKey = process.env.URL_ENCRYPTION_KEY;
 
 function parseContentRange(value: string | null) {
   const match = value?.match(/^bytes (\d+)-(\d+)\/(\d+)$/);
@@ -166,56 +165,7 @@ export default defineEventHandler(async (event) => {
     );
   }
 
-  const url = getQuery(event).url as string;
-  const headersParam = getQuery(event).headers as string;
-
-  if (!url) {
-    return sendError(
-      event,
-      createError({
-        statusCode: 400,
-        statusMessage: "URL parameter is required",
-      }),
-    );
-  }
-
-  if (!encryptionKey) {
-    return sendError(
-      event,
-      createError({
-        statusCode: 500,
-        statusMessage: "URL encryption key is required",
-      }),
-    );
-  }
-
-  const secret = getSecret(encryptionKey);
-
-  let decryptedUrl = "";
-  try {
-    decryptedUrl = decryptUrl(url, secret);
-  } catch {
-    return sendError(
-      event,
-      createError({
-        statusCode: 400,
-        statusMessage: "Invalid URL format",
-      }),
-    );
-  }
-
-  let headers = {};
-  try {
-    headers = headersParam ? JSON.parse(headersParam) : {};
-  } catch {
-    return sendError(
-      event,
-      createError({
-        statusCode: 400,
-        statusMessage: "Invalid headers format",
-      }),
-    );
-  }
+  const { url: decryptedUrl, headers } = readLink(event, "ts");
 
   const range = getRequestHeader(event, "range");
 

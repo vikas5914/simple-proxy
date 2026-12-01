@@ -1,11 +1,10 @@
 import { setResponseHeaders } from "h3";
-import { decryptUrl, encryptUrl, getSecret } from "../utils/encryption";
 import { FETCH_TIMEOUT_MS } from "../utils/constants";
+import { makeLink, readLink } from "../utils/link";
 import { isPromoRedirect } from "../utils/promo";
 
 // Check if caching is enabled via environment variable (disabled by default)
 const isCacheDisabled = () => process.env.ENABLE_CACHE !== "true";
-const encryptionKey = process.env.URL_ENCRYPTION_KEY;
 
 function parseURL(req_url: string, baseUrl?: string) {
   if (baseUrl) {
@@ -215,59 +214,9 @@ export function getCacheStats() {
  * Proxies m3u8 files and replaces the content to point to the proxy
  */
 async function proxyM3U8(event: any) {
-  const url = getQuery(event).url as string;
-  const headersParam = getQuery(event).headers as string;
-
-  if (!url) {
-    return sendError(
-      event,
-      createError({
-        statusCode: 400,
-        statusMessage: "URL parameter is required",
-      }),
-    );
-  }
-
-  if (!encryptionKey) {
-    return sendError(
-      event,
-      createError({
-        statusCode: 500,
-        statusMessage: "URL encryption key is required",
-      }),
-    );
-  }
-
-  const secret = getSecret(encryptionKey);
-
-  let decryptedUrl = "";
-  try {
-    decryptedUrl = decryptUrl(url, secret);
-  } catch {
-    return sendError(
-      event,
-      createError({
-        statusCode: 400,
-        statusMessage: "Invalid URL format",
-      }),
-    );
-  }
-
-  let headers = {};
-  try {
-    headers = headersParam ? JSON.parse(headersParam) : {};
-  } catch {
-    return sendError(
-      event,
-      createError({
-        statusCode: 400,
-        statusMessage: "Invalid headers format",
-      }),
-    );
-  }
+  const { url: decryptedUrl, headers } = readLink(event, "m3u8");
 
   try {
-    const encodedHeaders = encodeURIComponent(JSON.stringify(headers));
     const fetchHeaders = {
       "User-Agent":
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:93.0) Gecko/20100101 Firefox/93.0",
@@ -294,8 +243,8 @@ async function proxyM3U8(event: any) {
     const host = getRequestHost(event);
     const proto = getRequestProtocol(event);
     const baseProxyUrl = `${proto}://${host}`;
-    const toProxy = (upstreamUrl: string, route: string) =>
-      `${baseProxyUrl}/${route}?url=${encodeURIComponent(encryptUrl(upstreamUrl, secret))}&headers=${encodedHeaders}`;
+    const toProxy = (upstreamUrl: string, route: "m3u8-proxy" | "ts-proxy") =>
+      makeLink(baseProxyUrl, route === "m3u8-proxy" ? "m3u8" : "ts", upstreamUrl, headers);
 
     if (m3u8Content.includes("#EXT-X-STREAM-INF:")) {
       // This is a master playlist with multiple quality variants

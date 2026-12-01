@@ -9,6 +9,10 @@ services:
     environment:
       URL_ENCRYPTION_KEY: ${URL_ENCRYPTION_KEY}
       PROXY_KEY: ${PROXY_KEY}
+      # all, images or none: which links from before the sealed tokens still work.
+      OLD_LINKS: ${OLD_LINKS:-all}
+      # log or block: what happens to an IP above the request limit.
+      RATE_LIMIT: ${RATE_LIMIT:-log}
     # The shared tunnel's cloudflared (/opt/nanika/tunnel) reaches http://simple-proxy:3000 here.
     networks:
       - default

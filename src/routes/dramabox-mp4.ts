@@ -1,13 +1,11 @@
 import { sendStream, setResponseHeaders } from "h3";
-import { decryptUrl, getSecret } from "../utils/encryption";
 import {
   DramaBoxError,
   decryptedStream,
   getDramaBoxMeta,
   isDramaBoxEncrypted,
 } from "../utils/dramabox";
-
-const encryptionKey = process.env.URL_ENCRYPTION_KEY;
+import { readLink } from "../utils/link";
 
 function parseRange(header: string | undefined, size: number): [number, number] | null {
   const m = /^bytes=(\d*)-(\d*)$/.exec(header?.trim() ?? "");
@@ -26,23 +24,7 @@ function parseRange(header: string | undefined, size: number): [number, number] 
 export default defineEventHandler(async (event) => {
   if (isPreflightRequest(event)) return handleCors(event, {});
 
-  const token = getQuery(event).url as string;
-  if (!token) {
-    return sendError(event, createError({ statusCode: 400, statusMessage: "URL is required" }));
-  }
-  if (!encryptionKey) {
-    return sendError(
-      event,
-      createError({ statusCode: 500, statusMessage: "URL encryption key is required" }),
-    );
-  }
-
-  let url = "";
-  try {
-    url = decryptUrl(token, getSecret(encryptionKey));
-  } catch {
-    return sendError(event, createError({ statusCode: 400, statusMessage: "Invalid URL format" }));
-  }
+  const { url } = readLink(event, "dramabox");
   if (!isDramaBoxEncrypted(url)) {
     return sendError(
       event,

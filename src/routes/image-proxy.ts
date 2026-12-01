@@ -1,8 +1,6 @@
 import { sendStream, setResponseHeaders } from "h3";
-import { decryptUrl, getSecret } from "../utils/encryption";
 import { FETCH_TIMEOUT_MS } from "../utils/constants";
-
-const encryptionKey = process.env.URL_ENCRYPTION_KEY;
+import { readLink } from "../utils/link";
 
 // Image CDNs answer hotlink blocks and expired signatures with a 4xx that will not change on a
 // retry. Passing that status on with a short TTL lets Cloudflare answer the repeats.
@@ -18,56 +16,7 @@ export default defineEventHandler(async (event) => {
   // Handle CORS preflight requests
   if (isPreflightRequest(event)) return handleCors(event, {});
 
-  const url = getQuery(event).url as string;
-  const headersParam = getQuery(event).headers as string;
-
-  if (!url) {
-    return sendError(
-      event,
-      createError({
-        statusCode: 400,
-        statusMessage: "URL parameter is required",
-      }),
-    );
-  }
-
-  if (!encryptionKey) {
-    return sendError(
-      event,
-      createError({
-        statusCode: 500,
-        statusMessage: "URL encryption key is required",
-      }),
-    );
-  }
-
-  const secret = getSecret(encryptionKey);
-
-  let decryptedUrl = "";
-  try {
-    decryptedUrl = decryptUrl(url, secret);
-  } catch {
-    return sendError(
-      event,
-      createError({
-        statusCode: 400,
-        statusMessage: "Invalid URL format",
-      }),
-    );
-  }
-
-  let headers = {};
-  try {
-    headers = headersParam ? JSON.parse(headersParam) : {};
-  } catch {
-    return sendError(
-      event,
-      createError({
-        statusCode: 400,
-        statusMessage: "Invalid headers format",
-      }),
-    );
-  }
+  const { url: decryptedUrl, headers } = readLink(event, "image");
 
   try {
     // Build Referer from the image URL's origin if not provided
