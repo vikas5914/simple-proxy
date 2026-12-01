@@ -1,16 +1,16 @@
-import { sendStream, setResponseHeaders } from "h3";
-import { FETCH_TIMEOUT_MS } from "../utils/constants";
+import { setResponseHeaders } from "h3";
 import { readLink } from "../utils/link";
+import {
+  fetchUpstream,
+  idleGuarded,
+  sendUpstreamError,
+  streamToClient,
+  UpstreamError,
+} from "../utils/upstream";
 
 // Image CDNs answer hotlink blocks and expired signatures with a 4xx that will not change on a
 // retry. Passing that status on with a short TTL lets Cloudflare answer the repeats.
 const UPSTREAM_REFUSAL_TTL_SECONDS = 600;
-
-class UpstreamRefusal extends Error {
-  constructor(readonly status: number) {
-    super(`Failed to fetch image: ${status}`);
-  }
-}
 
 export default defineEventHandler(async (event) => {
   // Handle CORS preflight requests
@@ -36,19 +36,16 @@ export default defineEventHandler(async (event) => {
     };
     console.log(`[image-proxy] GET ${decryptedUrl}`);
 
-    const response = await globalThis.fetch(decryptedUrl, {
-      method: "GET",
-      headers: fetchHeaders,
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    });
+    const { res: response, abort } = await fetchUpstream(decryptedUrl, fetchHeaders);
 
     if (!response.ok) {
       await response.body?.cancel();
       if (response.status >= 400 && response.status < 500) {
-        throw new UpstreamRefusal(response.status);
+        throw new UpstreamError(response.status, `Failed to fetch image: ${response.status}`);
       }
       throw new Error(`Failed to fetch image: ${response.status} ${response.statusText}`);
     }
+    if (!response.body) throw new Error("Response body is empty");
 
     const contentType = response.headers.get("content-type") || "image/jpeg";
     const upstreamCacheControl = response.headers.get("cache-control");
@@ -71,25 +68,15 @@ export default defineEventHandler(async (event) => {
 
     setResponseHeaders(event, responseHeaders);
 
-    return sendStream(event, response.body as ReadableStream);
+    return await streamToClient(event, idleGuarded(response.body, abort), "image-proxy");
   } catch (error: any) {
-    console.error(`[image-proxy] FAIL ${decryptedUrl || url}`, error.message);
-    if (error instanceof UpstreamRefusal) {
-      setResponseHeaders(event, {
-        "Access-Control-Allow-Origin": "*",
-        "Cache-Control": `public, max-age=${UPSTREAM_REFUSAL_TTL_SECONDS}`,
-      });
-      return sendError(
-        event,
-        createError({ statusCode: error.status, statusMessage: error.message }),
-      );
-    }
-    return sendError(
+    console.error(`[image-proxy] FAIL ${decryptedUrl}`, error.message);
+    return sendUpstreamError(
       event,
-      createError({
-        statusCode: 500,
-        statusMessage: error.message || "Error proxying image",
-      }),
+      error,
+      error instanceof UpstreamError
+        ? `public, max-age=${UPSTREAM_REFUSAL_TTL_SECONDS}`
+        : "no-store",
     );
   }
 });

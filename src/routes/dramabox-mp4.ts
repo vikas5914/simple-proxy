@@ -1,11 +1,7 @@
-import { sendStream, setResponseHeaders } from "h3";
-import {
-  DramaBoxError,
-  decryptedStream,
-  getDramaBoxMeta,
-  isDramaBoxEncrypted,
-} from "../utils/dramabox";
+import { setResponseHeaders } from "h3";
+import { decryptedStream, getDramaBoxMeta, isDramaBoxEncrypted } from "../utils/dramabox";
 import { readLink } from "../utils/link";
+import { sendUpstreamError, streamToClient } from "../utils/upstream";
 
 function parseRange(header: string | undefined, size: number): [number, number] | null {
   const m = /^bytes=(\d*)-(\d*)$/.exec(header?.trim() ?? "");
@@ -62,16 +58,10 @@ export default defineEventHandler(async (event) => {
     }
     if (event.method === "HEAD") return "";
     console.log(`[dramabox-mp4] GET ${new URL(url).pathname} ${rangeHeader ?? "full"}`);
-    return sendStream(event, decryptedStream(url, meta, start, end));
+    const body = decryptedStream(url, meta, start, end).getReader();
+    return await streamToClient(event, body, "dramabox-mp4");
   } catch (error) {
-    const status = error instanceof DramaBoxError && error.status >= 400 ? error.status : 502;
     console.error(`[dramabox-mp4] FAIL ${url}`, error instanceof Error ? error.message : error);
-    return sendError(
-      event,
-      createError({
-        statusCode: status,
-        statusMessage: error instanceof Error ? error.message : "decrypt failed",
-      }),
-    );
+    return sendUpstreamError(event, error);
   }
 });

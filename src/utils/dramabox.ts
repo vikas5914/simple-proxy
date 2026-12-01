@@ -1,4 +1,5 @@
 import { createDecipheriv, createHash } from "node:crypto";
+import { UpstreamError } from "./upstream";
 
 // DramaBox "*.encrypt.mp4" files keep a plain `moov`, but the whole 16-byte blocks of every
 // sample are AES-128-ECB encrypted. The sample key is wrapped in the `PrivateKeyUri` metadata
@@ -19,14 +20,7 @@ const PIECE_BYTES = 2 * 1024 * 1024;
 
 const decoder = new TextDecoder();
 
-export class DramaBoxError extends Error {
-  constructor(
-    readonly status: number,
-    message: string,
-  ) {
-    super(message);
-  }
-}
+export class DramaBoxError extends UpstreamError {}
 
 function masterKey(url: string): string | null {
   try {

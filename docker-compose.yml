@@ -3,6 +3,12 @@ services:
     build: .
     container_name: simple-proxy
     restart: unless-stopped
+    init: true
+    logging:
+      driver: json-file
+      options:
+        max-size: 50m
+        max-file: "4"
     # Loopback only, for checks over SSH. Cloudflare comes in through the tunnel.
     ports:
       - "127.0.0.1:3000:3000"

@@ -2,6 +2,7 @@ import { setResponseHeaders } from "h3";
 import { FETCH_TIMEOUT_MS } from "../utils/constants";
 import { makeLink, readLink } from "../utils/link";
 import { isPromoRedirect } from "../utils/promo";
+import { fetchRetrying, sendUpstreamError, UpstreamError } from "../utils/upstream";
 
 // Check if caching is enabled via environment variable (disabled by default)
 const isCacheDisabled = () => process.env.ENABLE_CACHE !== "true";
@@ -224,13 +225,17 @@ async function proxyM3U8(event: any) {
     };
     console.log(`[m3u8-proxy] GET ${decryptedUrl}`);
 
-    const response = await globalThis.fetch(decryptedUrl, {
+    const response = await fetchRetrying(decryptedUrl, {
       headers: fetchHeaders,
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
 
     if (!response.ok) {
-      throw new Error(`Failed to fetch M3U8: ${response.status} ${response.statusText}`);
+      await response.body?.cancel();
+      throw new UpstreamError(
+        response.status,
+        `Failed to fetch M3U8: ${response.status} ${response.statusText}`,
+      );
     }
     if (isPromoRedirect(response)) {
       await response.body?.cancel();
@@ -238,6 +243,12 @@ async function proxyM3U8(event: any) {
     }
 
     const m3u8Content = await response.text();
+    // Block pages come with a 200 too, and each of their lines would become a segment link.
+    if (!m3u8Content.trimStart().startsWith("#EXTM3U")) {
+      throw new Error("Upstream did not send a playlist");
+    }
+    // Relative URIs belong to the address after redirects.
+    const playlistUrl = response.url || decryptedUrl;
 
     // Get the base URL for the host
     const host = getRequestHost(event);
@@ -253,10 +264,10 @@ async function proxyM3U8(event: any) {
 
       for (const line of lines) {
         if (line.startsWith("#")) {
-          newLines.push(proxyTagUri(line, decryptedUrl, toProxy).line);
+          newLines.push(proxyTagUri(line, playlistUrl, toProxy).line);
         } else if (line.trim()) {
           // This is a quality variant URL
-          const variantUrl = parseURL(line, decryptedUrl);
+          const variantUrl = parseURL(line, playlistUrl);
           if (variantUrl) {
             newLines.push(toProxy(variantUrl, "m3u8-proxy"));
           } else {
@@ -286,14 +297,14 @@ async function proxyM3U8(event: any) {
 
       for (const line of lines) {
         if (line.startsWith("#")) {
-          const tag = proxyTagUri(line, decryptedUrl, toProxy);
+          const tag = proxyTagUri(line, playlistUrl, toProxy);
           newLines.push(tag.line);
           if (tag.fileUrl && !isCacheDisabled()) {
             prefetchSegment(tag.fileUrl, headers as HeadersInit);
           }
         } else if (line.trim() && !line.startsWith("#")) {
           // This is a segment URL (.ts file)
-          const segmentUrl = parseURL(line, decryptedUrl);
+          const segmentUrl = parseURL(line, playlistUrl);
           if (segmentUrl) {
             segmentUrls.push(segmentUrl);
 
@@ -330,14 +341,8 @@ async function proxyM3U8(event: any) {
       return newLines.join("\n");
     }
   } catch (error: any) {
-    console.error(`[m3u8-proxy] FAIL ${decryptedUrl || url}`, error.message);
-    return sendError(
-      event,
-      createError({
-        statusCode: 500,
-        statusMessage: error.message || "Error proxying M3U8 file",
-      }),
-    );
+    console.error(`[m3u8-proxy] FAIL ${decryptedUrl}`, error.message);
+    return sendUpstreamError(event, error);
   }
 }
 

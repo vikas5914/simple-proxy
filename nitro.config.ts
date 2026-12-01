@@ -8,6 +8,8 @@ export default defineNitroConfig({
   runtimeConfig: {
     version: pkg.version,
   },
+  // Nitro copies only the Node files of an external package, and Bun resolves jose to another file.
+  externals: { inline: ["jose"] },
   alias: {
     "@": join(__dirname, "src"),
   },
